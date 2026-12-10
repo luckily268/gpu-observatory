@@ -14,6 +14,7 @@ import hmac
 import io
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import math
 import mimetypes
 import os
@@ -450,9 +451,13 @@ class MonitorServer(ThreadingHTTPServer):
 class MonitorHandler(BaseHTTPRequestHandler):
     server_version = "GPUObservatory/1.0"
 
+    def log_request(self, code="-", size="-"):
+        if getattr(self.server, "access_log", False):
+            # Never include URLs, headers or tokens in access logs.
+            LOG.info("HTTP response %s", code)
+
     def log_message(self, format, *args):
-        # Do not log request headers or query strings (tokens are never in URLs).
-        LOG.info("%s %s", self.client_address[0], args[1] if len(args) > 1 else "request")
+        LOG.warning("HTTP request could not be processed")
 
     def _origin_allowed(self):
         # Browsers can omit Origin on same-origin GETs. Validate Host before
@@ -548,6 +553,17 @@ class MonitorHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
 
+def make_log_handler(filename=None):
+    if filename:
+        handler = RotatingFileHandler(
+            filename, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8"
+        )
+    else:
+        handler = logging.StreamHandler()
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    return handler
+
+
 def main():
     parser = argparse.ArgumentParser(description="Read-only NVIDIA GPU monitoring dashboard")
     parser.add_argument("--host", default="127.0.0.1")
@@ -556,6 +572,8 @@ def main():
     parser.add_argument("--name", default=None, help="display name of the local server")
     parser.add_argument("--upstreams", default=os.environ.get("MONITOR_UPSTREAMS_FILE"), help="private JSON file with remote collector targets")
     parser.add_argument("--no-local", action="store_true", help="only aggregate remote collectors")
+    parser.add_argument("--log-file", help="rotate logs at 5 MiB, keeping 3 backups")
+    parser.add_argument("--access-log", action="store_true", help="also log each HTTP response (off by default)")
     args = parser.parse_args()
     token = os.environ.get("MONITOR_TOKEN", "")
     origin = os.environ.get("MONITOR_ALLOWED_ORIGIN", "")
@@ -574,9 +592,20 @@ def main():
         parser.error(f"Invalid upstream configuration: {error}")
     if args.no_local and not upstreams:
         parser.error("--no-local needs at least one upstream collector")
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    try:
+        handler = make_log_handler(args.log_file)
+    except OSError as error:
+        parser.error(f"Cannot open log file: {error}")
+    LOG.addHandler(handler)
+    LOG.setLevel(logging.INFO)
+    LOG.propagate = False
     store = MetricsStore(args.interval, args.name, upstreams, not args.no_local)
-    server = MonitorServer((args.host, args.port), store, token, origin, allowed_hosts=allowed_hosts)
+    try:
+        server = MonitorServer((args.host, args.port), store, token, origin, allowed_hosts=allowed_hosts)
+    except OSError as error:
+        LOG.error("Cannot start collector: %s", error)
+        parser.exit(1)
+    server.access_log = args.access_log
     store.start()
     LOG.info("Dashboard: http://%s:%d (read-only, sampling every %.1fs)", args.host, args.port, store.interval)
     try:

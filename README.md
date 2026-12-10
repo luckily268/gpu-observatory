@@ -65,6 +65,22 @@ export MONITOR_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(
 
 采集器也能直接托管网页。如果单独托管静态前端，让浏览器跨域直连接口，则应将 `MONITOR_ALLOWED_ORIGIN` 设为前端的完整来源，例如 `https://dashboard.example.com`。
 
+## 后台运行与日志
+
+在服务器已激活的 Python 环境中运行以下命令。已有采集器占用同一端口时，需要先停止对应进程。
+
+```bash
+nohup python server.py --host 127.0.0.1 --port 8765 \
+  --name "RTX 6000 Ada 节点" --log-file monitor.log \
+  > /dev/null 2>&1 < /dev/null &
+```
+
+默认关闭逐请求访问日志，保留启动、采集错误和异常请求提示。`--log-file` 启用大小轮转，每个文件 5 MiB，保留当前日志及 3 个备份，通常占用不超过约 20 MiB。备份为 `monitor.log.1` 至 `.3`。单条日志可能导致大小略超上限。排查访问问题时可临时加 `--access-log`。不指定 `--log-file` 时输出到终端。
+
+```bash
+tail -n 30 monitor.log
+```
+
 ## 多节点
 
 每台服务器各自运行一个采集器。通过内网、HTTPS 或各自的 SSH 隧道把采集器汇总到一台聚合器。在聚合器上保存私有配置文件，例如 `/private/upstreams.json`。
