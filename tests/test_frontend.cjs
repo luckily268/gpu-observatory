@@ -16,7 +16,7 @@ class Element {
 }
 const elements = new Map();
 const el = id => { if (!elements.has(id)) elements.set(id, new Element(id)); return elements.get(id); };
-const nav = ['overview', 'processes', 'alerts'].map(name => { const item = new Element(); item.dataset.view = name; return item; });
+const nav = ['overview', 'processes', 'alerts', 'cpu'].map(name => { const item = new Element(); item.dataset.view = name; return item; });
 const mini = Array.from({ length: 16 }, () => new Element());
 const submit = new Element();
 const document = {
@@ -57,6 +57,12 @@ const saveConnection = async (mode = 'live', endpoint = 'http://127.0.0.1:8765/a
   vm.runInContext(appSource, context); await settle();
   assert.match(el('stat-gpus').innerHTML, /^16 /); assert.equal(el('node-count').textContent, 2); assert.equal(cards(), 8); assert.equal(fetchCalls, 1);
   assert.match(el('data-notice').innerHTML, /模拟集群数据/);
+  assert.match(el('stat-cpu-cores').innerHTML, /128/);
+  assert.match(el('disk-partitions').innerHTML, /nvme0n1p2/);
+  assert.match(el('trend-gpu').innerHTML, /trend-gridline/);
+  assert.match(el('trend-cpu').innerHTML, /CPU 利用率/);
+  assert.match(el('cpu-table-body').innerHTML, /data-loader/);
+  await emit(nav[3], 'click'); assert.equal(el('cpu-view').hidden, false);
   await emit(el('node-grid'), 'click', { target: { closest: selector => selector === '[data-expand]' ? { dataset: { expand: 'a800-01' } } : null } });
   assert.equal(cards(), 12);
   el('search-input').value = '王辰'; await emit(el('search-input'), 'input'); assert.equal(el('gpu-count').textContent, 2); assert.equal(el('process-count').textContent, '2 个进程');
@@ -92,6 +98,25 @@ const saveConnection = async (mode = 'live', endpoint = 'http://127.0.0.1:8765/a
   fetchImpl = async () => response(live({ mode: 'demo' })); await emit(el('refresh-btn'), 'click'); assert.match(el('data-notice').innerHTML, /数据模式不匹配/);
   fetchImpl = async () => response(live({ nodes: [{ ...live().nodes[0], gpus: [{ ...live().nodes[0].gpus[0], memoryUsedMb: null, processes: [] }] }] })); await emit(el('refresh-btn'), 'click');
   el('node-filter').value = 'all'; await emit(el('node-filter'), 'change'); el('status-filter').value = 'all'; await emit(el('status-filter'), 'change'); assert.match(el('node-grid').innerHTML, /状态未知/); assert.match(el('stat-gpus-note').innerHTML, /1 张未知/);
+  assert.match(el('cpu-summary').textContent, /升级/);
+  fetchImpl = async () => response(live({ nodes: [{ ...live().nodes[0], cpuProcesses: Array.from({ length: 30 }, (_, i) => ({ pid: i, name: '<script>cpu</script>', user: 'worker', cpuPercent: i, memoryMb: 500, memoryPercent: 1, status: 'running', elapsedSeconds: 100 })), cpuProcessCount: 30 }] }));
+  await emit(el('refresh-btn'), 'click');
+  assert.match(el('cpu-page').textContent, /1 \/ 2/);
+  assert.match(el('cpu-table-body').innerHTML, /&lt;script&gt;/);
+  assert.doesNotMatch(el('cpu-table-body').innerHTML, /<script>/);
+  await emit(el('cpu-next'), 'click'); assert.equal(el('cpu-page').textContent, '2 / 2');
+  el('search-input').value = 'no-such-cpu'; await emit(el('search-input'), 'input'); assert.match(el('cpu-table-body').innerHTML, /没有匹配/);
+  el('search-input').value = ''; await emit(el('search-input'), 'input');
+  const chartSample = (time, cpu) => live({ timestamp: time, nodes: [{ ...live().nodes[0], sampledAt: time, cpuPercent: cpu, cpuLogicalCount: 64, directoryDisk: {directory: '/work/<img>', device: '/dev/test', mountpoint: '/work', usedBytes: 1024, freeBytes: 2048, totalBytes: 3072} }] });
+  const sampleTime = new Date(Date.now() + 1000).toISOString();
+  fetchImpl = async () => response(chartSample(sampleTime, 75));
+  await emit(el('refresh-btn'), 'click');
+  assert.match(el('stat-cpu-util').innerHTML, /75/);
+  assert.match(el('disk-partitions').innerHTML, /&lt;img&gt;/);
+  assert.match(el('trend-cpu').innerHTML, /trend-point/);
+  const frozenChart = el('trend-cpu').innerHTML;
+  await emit(el('refresh-btn'), 'click');
+  assert.equal(el('trend-cpu').innerHTML, frozenChart, 'duplicate timestamp must not create history');
   let resolveLate;
   fetchImpl = () => new Promise(resolve => { resolveLate = resolve; });
   const callsBefore = fetchCalls;

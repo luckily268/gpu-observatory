@@ -152,6 +152,75 @@ def process_details(item, now=None):
     return result
 
 
+class CPUProcessSampler:
+    """Measure CPU deltas across samples, independent of sampler worker threads."""
+
+    def __init__(self):
+        self.previous = {}
+        self.lock = threading.Lock()
+
+    def collect(self, total_memory):
+        with self.lock:
+            now = time.monotonic()
+            current = {}
+            rows = []
+            for process in psutil.process_iter():
+                try:
+                    with process.oneshot():
+                        created = process.create_time()
+                        times = process.cpu_times()
+                        cpu_seconds = times.user + times.system
+                        key = (process.pid, created)
+                        previous = self.previous.get(key)
+                        cpu = None
+                        if previous and now > previous[0]:
+                            cpu = round(max(0, cpu_seconds - previous[1]) / (now - previous[0]) * 100, 1)
+                        current[key] = (now, cpu_seconds)
+                        memory = process.memory_info().rss
+                        row = {
+                            "pid": process.pid, "name": process.name(), "user": None,
+                            "cpuPercent": cpu, "memoryMb": round(memory / 1024 ** 2, 1),
+                            "memoryPercent": round(memory / total_memory * 100, 2) if total_memory else None,
+                            "elapsedSeconds": max(0, int(time.time() - created)),
+                            "status": process.status(),
+                        }
+                        try:
+                            row["user"] = process.username()
+                        except (psutil.Error, OSError):
+                            pass
+                        rows.append(row)
+                except (psutil.Error, OSError):
+                    continue
+            self.previous = current
+            rows.sort(key=lambda row: (row["cpuPercent"] or 0, row["memoryMb"]), reverse=True)
+            return rows[:1000], len(rows)
+
+
+CPU_SAMPLER = CPUProcessSampler()
+
+
+def collect_directory_disk(directory=None):
+    """Describe the filesystem containing the collector's working directory."""
+    directory = os.path.realpath(directory or os.getcwd())
+    usage = psutil.disk_usage(directory)
+    matches = []
+    for partition in psutil.disk_partitions(all=True):
+        mountpoint = os.path.realpath(partition.mountpoint)
+        try:
+            if os.path.commonpath([directory, mountpoint]) == mountpoint:
+                matches.append(partition)
+        except ValueError:
+            continue
+    partition = max(matches, key=lambda item: len(os.path.realpath(item.mountpoint)), default=None)
+    return {
+        "directory": directory,
+        "device": partition.device if partition else None,
+        "mountpoint": partition.mountpoint if partition else None,
+        "fsType": partition.fstype if partition else None,
+        "totalBytes": usage.total, "usedBytes": usage.used, "freeBytes": usage.free,
+    }
+
+
 def collect_local(node_name=None, interval=2):
     hostname = socket.gethostname()
     try:
@@ -164,7 +233,9 @@ def collect_local(node_name=None, interval=2):
         "name": node_name or os.environ.get("MONITOR_NODE_NAME", hostname),
         "host": address, "status": "online", "cpuPercent": None,
         "ramUsedGb": None, "ramTotalGb": None, "uptimeSeconds": None,
-        "gpus": [], "sampledAt": iso_now(), "warnings": warnings,
+        "gpus": [], "cpuProcesses": None, "cpuProcessCount": None,
+        "cpuLogicalCount": None, "cpuPhysicalCount": None, "directoryDisk": None,
+        "sampledAt": iso_now(), "warnings": warnings,
         "sampleIntervalSeconds": sample_interval(interval),
     }
     if psutil is None:
@@ -182,6 +253,16 @@ def collect_local(node_name=None, interval=2):
             )
         except (psutil.Error, OSError):
             warnings.append("系统指标暂时不可用。")
+        try:
+            node["cpuProcesses"], node["cpuProcessCount"] = CPU_SAMPLER.collect(psutil.virtual_memory().total)
+        except (psutil.Error, OSError):
+            warnings.append("CPU 进程采集暂时不可用。")
+        node["cpuLogicalCount"] = psutil.cpu_count(logical=True)
+        node["cpuPhysicalCount"] = psutil.cpu_count(logical=False)
+        try:
+            node["directoryDisk"] = collect_directory_disk()
+        except (psutil.Error, OSError):
+            warnings.append("当前工作目录的磁盘信息暂时不可用。")
     try:
         node["gpus"] = parse_gpus(run_nvidia(f"--query-gpu={GPU_FIELDS}"))
     except FileNotFoundError:

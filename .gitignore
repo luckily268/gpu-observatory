@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+*.log
+.env
+.env.*
+*.token
+remote-nodes.json
+.openai/

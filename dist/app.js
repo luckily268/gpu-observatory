@@ -29,7 +29,7 @@
   const occupancyKnown = (gpu) => gpu.memoryUsedMb !== null || gpu.processes.length > 0;
   const state = {
     mode: 'demo', nodes: [], timestamp: null, received: false, error: '', paused: false,
-    view: 'overview', search: '', nodeFilter: 'all', statusFilter: 'all', sort: 'default',
+    view: 'overview', cpuNode: 'all', cpuSort: 'cpu', cpuPage: 0, search: '', nodeFilter: 'all', statusFilter: 'all', sort: 'default',
     interval: 2000, endpoint: '', token: '', timer: null, abort: null, busy: false,
     generation: 0, expanded: new Set(), history: [], detail: null, tick: 0, warnings: [], collecting: false, maxAgeMs: 15000
   };
@@ -101,7 +101,15 @@
     ];
     return {
       mode: 'demo', timestamp: new Date().toISOString(), nodes: nodes.map((node, n) => ({
-        ...node, cpuPercent: Math.round(node.cpuPercent + Math.sin(tick * .7 + n) * 3),
+        ...node,
+        cpuProcesses: [
+          { pid: 18242 + n, user: '林晓', name: 'python', cpuPercent: 124 + Math.round(Math.sin(tick) * 8), memoryMb: 5632, memoryPercent: 1.1, elapsedSeconds: 269820 + tick * 2, status: 'running' },
+          { pid: 28401 + n, user: '王辰', name: 'data-loader', cpuPercent: 38, memoryMb: 2048, memoryPercent: .4, elapsedSeconds: 13710, status: 'sleeping' },
+          { pid: 1924 + n, user: 'root', name: 'systemd', cpuPercent: .2, memoryMb: 16, memoryPercent: .01, elapsedSeconds: 349240, status: 'sleeping' }
+        ], cpuProcessCount: 3,
+        cpuLogicalCount: 64, cpuPhysicalCount: 32,
+        directoryDisk: { directory: '/home/lab/gpu-observatory', device: '/dev/nvme0n1p2', mountpoint: '/', fsType: 'ext4', totalBytes: 1024 ** 4, usedBytes: (360 + n * 100) * 1024 ** 3, freeBytes: (664 - n * 100) * 1024 ** 3 },
+        cpuPercent: Math.round(node.cpuPercent + Math.sin(tick * .7 + n) * 3),
         uptimeSeconds: node.uptimeSeconds + tick * state.interval / 1000,
         gpus: node.utilization.map((base, index) => ({
           index, uuid: `demo-${n}-${index}`, name: 'NVIDIA A800-SXM4-80GB',
@@ -130,6 +138,21 @@
         id, name: String(node.name || id), host: String(node.host || '—'), status: String(node.status || 'unknown'),
         cpuPercent: clamp(number(node.cpuPercent)), ramUsedGb: clamp(number(node.ramUsedGb), Infinity),
         ramTotalGb: clamp(number(node.ramTotalGb), Infinity), uptimeSeconds: clamp(number(node.uptimeSeconds), Infinity),
+        cpuLogicalCount: clamp(number(node.cpuLogicalCount), Infinity),
+        cpuPhysicalCount: clamp(number(node.cpuPhysicalCount), Infinity),
+        directoryDisk: node.directoryDisk && typeof node.directoryDisk === 'object' ? {
+          directory: String(node.directoryDisk.directory || '未知目录'), device: String(node.directoryDisk.device || '分区名不可用'),
+          mountpoint: String(node.directoryDisk.mountpoint || '未知挂载点'), fsType: String(node.directoryDisk.fsType || ''),
+          usedBytes: clamp(number(node.directoryDisk.usedBytes), Infinity), freeBytes: clamp(number(node.directoryDisk.freeBytes), Infinity),
+          totalBytes: clamp(number(node.directoryDisk.totalBytes), Infinity)
+        } : null,
+        cpuProcessCount: number(node.cpuProcessCount),
+        cpuProcesses: Array.isArray(node.cpuProcesses) ? node.cpuProcesses.filter(p => p && typeof p === 'object').map(p => ({
+          pid: number(p.pid), name: String(p.name || '未知进程'), user: String(p.user || '未知用户'),
+          cpuPercent: clamp(number(p.cpuPercent), Infinity), memoryMb: clamp(number(p.memoryMb), Infinity),
+          memoryPercent: clamp(number(p.memoryPercent)), elapsedSeconds: clamp(number(p.elapsedSeconds), Infinity),
+          status: String(p.status || 'unknown')
+        })) : null,
         sampledAt,
         stale: node.stale === true || (sampledAt !== null && Date.now() - Date.parse(sampledAt) > nodeMaxAgeMs),
         warnings: Array.isArray(node.warnings) ? node.warnings.map(String) : [],
@@ -160,10 +183,82 @@
     return [...processes.values()];
   }
 
+  function currentResources() {
+    const fresh = !state.error && Date.now() - Date.parse(state.timestamp) <= state.maxAgeMs;
+    const nodes = fresh ? state.nodes.filter(node => node.status === 'online' && !node.stale) : [];
+    const gpus = nodes.flatMap(node => node.gpus);
+    const cpus = nodes.filter(node => node.cpuPercent !== null);
+    const weighted = cpus.length > 0 && cpus.every(node => node.cpuLogicalCount > 0);
+    const cpu = !cpus.length ? null : weighted
+      ? sum(cpus.map(node => node.cpuPercent * node.cpuLogicalCount)) / sum(cpus.map(node => node.cpuLogicalCount))
+      : average(cpus.map(node => node.cpuPercent));
+    return { nodes, gpu: average(gpus.map(gpu => gpu.utilization)), cpu, weighted };
+  }
+
   function updateHistory() {
-    const gpus = state.nodes.flatMap((node) => node.gpus);
-    state.history.push({ utilization: average(gpus.map((gpu) => gpu.utilization)), memory: sum(gpus.map((gpu) => gpu.memoryUsedMb)) / 1024 });
-    if (state.history.length > 30) state.history.shift();
+    const time = Date.parse(state.timestamp);
+    const last = state.history[state.history.length - 1];
+    if (!Number.isFinite(time) || (last && time <= last.time)) return;
+    const resources = currentResources();
+    const stale = Date.now() - time > state.maxAgeMs || time > Date.now() + 60000;
+    state.history.push({ time, utilization: stale ? null : resources.gpu, cpu: stale ? null : resources.cpu,
+      interval: Math.max(state.interval, state.maxAgeMs / 3), memory: sum(resources.nodes.flatMap(node => node.gpus).map(gpu => gpu.memoryUsedMb)) / 1024 });
+    state.history = state.history.filter(sample => sample.time >= time - 300000).slice(-301);
+  }
+
+  function renderTrends() {
+    const last = state.history[state.history.length - 1];
+    const end = last ? last.time : Date.now();
+    const start = end - 300000;
+    const label = time => new Date(time).toLocaleTimeString('zh-CN', { hour12: false });
+    for (const [key, id] of [['utilization', 'gpu'], ['cpu', 'cpu']]) {
+      let path = '', previous = null;
+      state.history.forEach(sample => {
+        const value = sample[key];
+        if (value === null) { previous = null; return; }
+        const x = 42 + (sample.time - start) / 300000 * 542;
+        const y = 150 - Math.max(0, Math.min(100, value)) / 100 * 130;
+        const gap = !previous || sample.time - previous.time > Math.max(sample.interval, previous.interval) * 2.5;
+        path += `${gap ? 'M' : 'L'}${x.toFixed(2)},${y.toFixed(2)} `;
+        previous = sample;
+      });
+      const grid = [0, 25, 50, 75, 100].map(value => {
+        const y = 150 - value / 100 * 130;
+        return `<line class="trend-gridline" x1="42" x2="584" y1="${y}" y2="${y}"/><text x="32" y="${y + 4}" text-anchor="end">${value}%</text>`;
+      }).join('');
+      const ticks = [0, .5, 1].map(ratio => `<text x="${42 + ratio * 542}" y="178" text-anchor="${ratio === 0 ? 'start' : ratio === 1 ? 'end' : 'middle'}">${label(start + ratio * 300000)}</text>`).join('');
+      const value = last ? last[key] : null;
+      const point = value === null ? '' : `<circle class="trend-point" cx="584" cy="${150 - Math.max(0, Math.min(100, value)) / 100 * 130}" r="3.5"/>`;
+      $('trend-' + id).innerHTML = `<title>${id.toUpperCase()} 利用率，最近 5 分钟</title>${grid}${ticks}<path class="trend-line" d="${path}"/>${point}${!path ? '<text x="315" y="88" text-anchor="middle">等待有效采样</text>' : ''}`;
+      $('trend-' + id + '-value').textContent = percent(value);
+    }
+    $('trend-status').textContent = state.paused ? '自动刷新已暂停' : state.error ? '连接异常，保留历史采样' : `${state.mode === 'demo' ? '模拟数据' : '实时采样'} · ${state.history.length} 次采样`;
+  }
+
+  function bytes(value) {
+    if (value === null) return '—';
+    const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
+    const index = value > 0 ? Math.min(5, Math.floor(Math.log(value) / Math.log(1024))) : 0;
+    return `${pretty(value / 1024 ** index, 1)} ${units[index]}`;
+  }
+
+  function renderSystemStats() {
+    const resources = currentResources();
+    const cores = state.nodes.filter(node => node.cpuLogicalCount !== null);
+    const missing = state.nodes.length - cores.length;
+    $('stat-cpu-cores').innerHTML = `${cores.length ? sum(cores.map(node => node.cpuLogicalCount)) : '—'} <small>逻辑核</small>`;
+    $('stat-cpu-cores-note').textContent = `${state.nodes.length} 个节点${missing ? ` · ${missing} 个核数未提供` : ' · 已识别 CPU 资源'}`;
+    $('stat-cpu-util').innerHTML = `${resources.cpu === null ? '—' : pretty(resources.cpu, 1)}<small>%</small>`;
+    $('stat-cpu-util-note').textContent = `${resources.weighted ? '按逻辑核数加权' : '按有效节点平均'} · 仅在线有效采样`;
+    const disks = state.nodes.filter(node => node.directoryDisk);
+    const free = disks.map(node => node.directoryDisk.freeBytes).filter(value => value !== null);
+    $('stat-disk').innerHTML = `${free.length ? bytes(sum(free)) : '—'} <small>可用</small>`;
+    $('stat-disk-note').textContent = `${disks.length} 个节点提供当前目录分区${disks.length > 1 ? ' · 可用空间为逐节点相加，共享分区可能重复' : ''}${disks.length < state.nodes.length ? ' · 部分采集器需升级' : ''}`;
+    $('disk-partitions').innerHTML = disks.map(node => {
+      const disk = node.directoryDisk;
+      return `<div class="disk-partition"><strong>${escapeHtml(node.name)} · ${escapeHtml(disk.device)}</strong><span>${escapeHtml(disk.directory)} → ${escapeHtml(disk.mountpoint)} ${escapeHtml(disk.fsType)}</span><span>已用 ${bytes(disk.usedBytes)} / 剩余 ${bytes(disk.freeBytes)} / 总量 ${bytes(disk.totalBytes)}${node.stale || node.status !== 'online' ? ' · 最后观测值' : ''}</span></div>`;
+    }).join('') || '<span>升级服务器采集器后可查看当前目录磁盘分区。</span>';
+    renderTrends();
   }
 
   function sparkline(id, key) {
@@ -271,6 +366,41 @@
     $('process-table-body').innerHTML = processes.map((process) => `<tr><td><div class="user-cell">${avatar(process.user)}<strong>${escapeHtml(process.user)}</strong></div></td><td><div class="table-process"><strong title="${escapeHtml(process.command)}">${escapeHtml(process.name)}</strong><span>PID ${escapeHtml(process.pid ?? '—')}</span></div></td><td><div class="table-node"><strong>${escapeHtml(process.node.name)}</strong><span>GPU ${process.gpus.join(', ')}</span></div></td><td class="table-memory">${gb(process.memoryMb)} <small>GB</small></td><td class="data-muted">${duration(process.elapsedSeconds)}</td><td><button class="table-action" data-detail-node="${escapeHtml(process.node.id)}" data-detail-gpu="${process.gpus[0]}" aria-label="查看 ${escapeHtml(process.node.name)} GPU ${process.gpus[0]}">查看 GPU ${icon('arrow')}</button></td></tr>`).join('') || `<tr><td colspan="6"><div class="empty-state">${state.search ? '没有匹配的计算进程' : '暂无 GPU 计算进程'}</div></td></tr>`;
   }
 
+  function renderCPU() {
+    const selected = state.nodes.filter(node => state.cpuNode === 'all' || node.id === state.cpuNode);
+    const options = `<option value="all">全部节点</option>${state.nodes.map(node => `<option value="${escapeHtml(node.id)}">${escapeHtml(node.name)}</option>`).join('')}`;
+    const selector = $('cpu-node-filter');
+    if (selector.innerHTML !== options) selector.innerHTML = options;
+    if (!state.nodes.some(node => node.id === state.cpuNode)) state.cpuNode = 'all';
+    selector.value = state.cpuNode;
+    const missing = selected.filter(node => node.cpuProcesses === null);
+    const rows = selected.flatMap(node => (node.cpuProcesses || []).map(process => ({ ...process, node })));
+    const filtered = rows.filter(process => !state.search || `${process.name} ${process.pid} ${process.user} ${process.node.name} ${process.node.host}`.toLowerCase().includes(state.search));
+    filtered.sort((a, b) => state.cpuSort === 'pid' ? (a.pid ?? 0) - (b.pid ?? 0) : (b[state.cpuSort === 'memory' ? 'memoryMb' : 'cpuPercent'] ?? -1) - (a[state.cpuSort === 'memory' ? 'memoryMb' : 'cpuPercent'] ?? -1));
+    const pages = Math.max(1, Math.ceil(filtered.length / 25));
+    state.cpuPage = Math.min(state.cpuPage, pages - 1);
+    $('cpu-count').textContent = `${filtered.length} 个进程`;
+    const incomplete = selected.some(node => (node.cpuProcessCount ?? 0) > (node.cpuProcesses?.length ?? 0));
+    const stale = selected.some(node => node.stale || node.status !== 'online');
+    $('cpu-summary').textContent = [
+      state.mode === 'demo' ? '当前为模拟进程数据。' : '进程信息来自服务器当前账号可读取的范围。',
+      missing.length ? `${missing.length} 个节点未提供 CPU 进程数据，请升级并重启服务器采集器。` : '',
+      incomplete ? '进程较多，采集器返回 CPU / 内存占用最高的 1000 个进程。' : '',
+      stale || state.error ? '包含最后观测值，请留意节点连接状态。' : ''
+    ].filter(Boolean).join(' ');
+    const statusLabels = { running: '运行中', sleeping: '休眠', idle: '空闲', zombie: '僵尸', stopped: '已停止', 'disk-sleep': '等待磁盘' };
+    $('cpu-table-body').innerHTML = filtered.slice(state.cpuPage * 25, (state.cpuPage + 1) * 25).map(process => `<tr>
+      <td><div class="table-process"><strong>${escapeHtml(process.name)}</strong><span>PID ${pretty(process.pid)}</span></div></td>
+      <td>${escapeHtml(process.user)}</td><td>${escapeHtml(process.node.name)}</td>
+      <td><span class="cpu-value">${process.cpuPercent === null ? '采样中' : percent(process.cpuPercent)}</span><span class="cpu-meter"><i style="width:${Math.min(100, process.cpuPercent ?? 0)}%"></i></span></td>
+      <td>${pretty(process.memoryMb, 1)} MB <span class="data-muted">/ ${pretty(process.memoryPercent, 2)}%</span></td>
+      <td>${escapeHtml(statusLabels[process.status] || process.status)}</td><td>${duration(process.elapsedSeconds)}</td>
+    </tr>`).join('') || `<tr><td colspan="7"><div class="empty-state">${missing.length ? '采集器尚未提供 CPU 进程信息' : state.received ? '没有匹配的 CPU 进程' : '等待服务器采样'}</div></td></tr>`;
+    $('cpu-page').textContent = `${state.cpuPage + 1} / ${pages}`;
+    $('cpu-prev').disabled = state.cpuPage === 0;
+    $('cpu-next').disabled = state.cpuPage >= pages - 1;
+  }
+
   function currentAlerts() {
     const alerts = [];
     state.nodes.forEach((node) => {
@@ -326,6 +456,7 @@
     $('pause-btn').setAttribute('aria-pressed', String(state.paused));
     $('refresh-btn').classList.toggle('refreshing', state.busy);
     $('refresh-btn').disabled = state.busy;
+    renderTrends();
   }
 
   function syncNodeFilter() {
@@ -337,13 +468,14 @@
   }
 
   function render() {
-    syncNodeFilter(); renderStats(); renderNodes(); renderProcesses(); renderAlerts(); renderStatus();
+    syncNodeFilter(); renderStats(); renderSystemStats(); renderNodes(); renderProcesses(); renderCPU(); renderAlerts(); renderStatus();
     if (state.detail && $('detail-dialog').open) renderDetail();
   }
 
   function switchView(view) {
     state.view = view;
-    const titles = { overview: ['集群概览', '让每一份算力，清晰可见。实时掌握 GPU 与进程的运行状态。'], processes: ['进程管理', '谁在使用算力？查看计算进程、所属用户与显存分配。'], alerts: ['资源告警', '及时发现温度、显存与节点连接异常。'] };
+    $('trend-panel').hidden = view !== 'overview';
+    const titles = { cpu: ['CPU 进程', '查看系统进程的 CPU、内存和运行状态。'], overview: ['集群概览', '查看节点资源、GPU 和进程的实时状态。'], processes: ['GPU 进程', '查看计算进程、所属用户和显存分配。'], alerts: ['资源告警', '及时发现温度、显存与节点连接异常。'] };
     document.querySelectorAll('[data-view]').forEach((button) => {
       button.classList.toggle('active', button.dataset.view === view);
       if (button.dataset.view === view) button.setAttribute('aria-current', 'page'); else button.removeAttribute('aria-current');
@@ -485,7 +617,11 @@
   }
 
   document.querySelectorAll('[data-view]').forEach((button) => button.addEventListener('click', () => switchView(button.dataset.view)));
-  $('search-input').addEventListener('input', (event) => { state.search = event.target.value.trim().toLowerCase(); renderNodes(); renderProcesses(); });
+  $('cpu-node-filter').addEventListener('change', event => { state.cpuNode = event.target.value; state.cpuPage = 0; renderCPU(); });
+  $('cpu-sort').addEventListener('change', event => { state.cpuSort = event.target.value; state.cpuPage = 0; renderCPU(); });
+  $('cpu-prev').addEventListener('click', () => { state.cpuPage = Math.max(0, state.cpuPage - 1); renderCPU(); });
+  $('cpu-next').addEventListener('click', () => { state.cpuPage += 1; renderCPU(); });
+  $('search-input').addEventListener('input', (event) => { state.search = event.target.value.trim().toLowerCase(); state.cpuPage = 0; renderNodes(); renderProcesses(); renderCPU(); });
   $('node-filter').addEventListener('change', (event) => { state.nodeFilter = event.target.value; renderNodes(); renderProcesses(); });
   $('status-filter').addEventListener('change', (event) => { state.statusFilter = event.target.value; renderNodes(); });
   $('sort-select').addEventListener('change', (event) => { state.sort = event.target.value; renderNodes(); });
